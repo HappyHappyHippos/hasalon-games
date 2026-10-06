@@ -4,7 +4,7 @@ import { selectMySeat, useStore } from '../store';
 import { useT } from '../strings';
 import { socket } from '../net/socket';
 import { sfx } from '../audio';
-import { music } from '../music';
+import { music, sliderToVolume, volumeToSlider } from '../music';
 import { Button } from './Button';
 import { Toggle } from './Toggle';
 import { useHasTouch } from './useTouchControls';
@@ -345,10 +345,10 @@ export function OptionsMenu(): JSX.Element {
               type="range"
               min={0}
               max={100}
-              value={Math.round(musicVolume * 100)}
+              value={volumeToSlider(musicVolume)}
               disabled={musicMuted}
               onChange={(event) => {
-                const volume = Number(event.target.value) / 100;
+                const volume = sliderToVolume(Number(event.target.value));
                 music.setVolume(volume);
                 setMusicVolume(volume);
               }}

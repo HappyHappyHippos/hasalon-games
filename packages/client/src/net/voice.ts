@@ -11,6 +11,9 @@
  * Audio stays peer-to-peer. The game server relays opaque signalling and mints
  * short-lived TURN credentials; it never receives media.
  */
+import { sfx } from '../audio';
+import { applyAudioSession, setMicOpen } from '../audioSession';
+
 const STUN_ONLY_SERVERS: RTCIceServer[] = [
   { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
 ];
@@ -24,6 +27,9 @@ const LEVEL_INTERVAL_MS = 250;
 const SPEAKING_ON = 0.045;
 const SPEAKING_OFF = 0.03;
 const SPEAKING_HANG_MS = 350;
+const DEVICE_CHANGE_SETTLE_MS = 600;
+const MIC_RECOVERY_RETRIES = 3;
+const MIC_RECOVERY_DELAY_MS = 1_000;
 
 export type PeerStatus = 'connecting' | 'connected' | 'recovering' | 'failed';
 export type VoiceError = 'denied' | 'nodevice' | 'unsupported' | null;
@@ -132,10 +138,6 @@ type Listener = (snapshot: VoiceSnapshot) => void;
 
 type WindowWithWebkitAudio = Window & { webkitAudioContext?: typeof AudioContext };
 
-type NavigatorWithAudioSession = Navigator & {
-  audioSession?: { type: 'auto' | 'playback' | 'transient' | 'transient-solo' | 'ambient' | 'play-and-record' };
-};
-
 function audioContextCtor(): typeof AudioContext | null {
   if (typeof window === 'undefined') return null;
   return window.AudioContext ?? (window as WindowWithWebkitAudio).webkitAudioContext ?? null;
@@ -147,15 +149,6 @@ function canReceive(): boolean {
 
 function canSpeak(): boolean {
   return canReceive() && !!navigator.mediaDevices?.getUserMedia;
-}
-
-function setAudioSession(type: 'playback' | 'play-and-record'): void {
-  try {
-    const session = (navigator as NavigatorWithAudioSession).audioSession;
-    if (session) session.type = type;
-  } catch {
-    // Experimental WebKit API: routing still works through the normal element.
-  }
 }
 
 async function loadIceConfig(
@@ -233,6 +226,7 @@ export class Voice {
   private contextWatched = false;
   private wakeContext: (() => void) | null = null;
   private recoveringMic = false;
+  private deviceChangeTimer: number | null = null;
   /** Invalidates getUserMedia/fetch work that outlives a room. */
   private generation = 0;
 
@@ -338,14 +332,14 @@ export class Voice {
     // iOS analyser inside the user-activation window; voice itself does not
     // depend on the context succeeding.
     this.ensureOutputContext();
-    setAudioSession('play-and-record');
+    setMicOpen(true);
 
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia(microphoneConstraints());
     } catch (error) {
       const name = (error as DOMException | undefined)?.name;
-      setAudioSession('playback');
+      setMicOpen(false);
       this.emit({ error: name === 'NotFoundError' ? 'nodevice' : 'denied' });
       return;
     }
@@ -356,12 +350,16 @@ export class Voice {
     }
 
     this.stream = stream;
+    // Opening a Bluetooth headset's microphone drops it into its call profile
+    // at a lower sample rate, which on iPhone garbles or silences a game-sound
+    // context built before. Closing it switches back. Both are route changes.
+    sfx.reset();
     this.deaf = false;
     const track = stream.getAudioTracks()[0];
     if (!track) {
       stream.getTracks().forEach((item) => item.stop());
       this.stream = null;
-      setAudioSession('playback');
+      setMicOpen(false);
       this.emit({ error: 'nodevice' });
       return;
     }
@@ -386,10 +384,20 @@ export class Voice {
     track.addEventListener('ended', () => void this.recoverTrack(), { once: true });
   }
 
-  private async recoverTrack(): Promise<void> {
+  /**
+   * Swap in a fresh microphone track without touching any peer connection.
+   *
+   * `attempt` counts retries. Plugging in or connecting a headset makes the
+   * device briefly unopenable — on Windows a Bluetooth headset is mid-way
+   * through switching into its call profile, and `getUserMedia` fails with
+   * `NotReadableError` for a second or so. Giving up there left the speaker on
+   * a dead track with the mic button still lit, so it retries a few times.
+   */
+  private async recoverTrack(attempt = 0): Promise<void> {
     if (!this.stream || !this.selfId || this.recoveringMic) return;
     this.recoveringMic = true;
     const generation = this.generation;
+    let retry = false;
     try {
       const replacement = await navigator.mediaDevices.getUserMedia(microphoneConstraints());
       if (generation !== this.generation || !this.stream) {
@@ -419,10 +427,42 @@ export class Voice {
       // Permission/device errors are actionable only when the user explicitly
       // opens the mic. During recovery, retain the visible active state and let
       // the next foreground/online event retry without a misleading toast.
+      retry = attempt < MIC_RECOVERY_RETRIES;
     } finally {
       this.recoveringMic = false;
     }
+    if (retry) {
+      window.setTimeout(() => {
+        if (generation === this.generation) void this.recoverTrack(attempt + 1);
+      }, MIC_RECOVERY_DELAY_MS);
+    }
   }
+
+  /**
+   * Headphones arrived or left. Several events land in a burst for one device
+   * (a Bluetooth headset registers its stereo and its call endpoints
+   * separately), so this waits for the burst to settle and acts once.
+   *
+   * The microphone is re-opened on the *current* default rather than kept on
+   * whatever it was. Without this, a headset plugged in after the mic was opened
+   * was ignored — the laptop or phone microphone kept capturing from across the
+   * room — and one unplugged mid-call left a track that never ended but never
+   * carried sound again either, which is what Chrome does with a vanished
+   * device. Re-opening is prompt-free once permission exists, and the peers
+   * only ever see `replaceTrack`, so nobody's connection is renegotiated.
+   */
+  private onDeviceChange = (): void => {
+    if (this.deviceChangeTimer !== null) window.clearTimeout(this.deviceChangeTimer);
+    this.deviceChangeTimer = window.setTimeout(() => {
+      this.deviceChangeTimer = null;
+      if (document.visibilityState === 'hidden') return;
+      if (this.ctx && this.ctx.state !== 'running') void this.ctx.resume().catch(() => undefined);
+      if (this.stream) void this.recoverTrack();
+      for (const peer of this.peers.values()) {
+        if (peer.audio.paused) this.attemptPlay(peer);
+      }
+    }, DEVICE_CHANGE_SETTLE_MS);
+  };
 
   /** Close the microphone while preserving every receive path. */
   stopMic(announce = true): void {
@@ -431,10 +471,11 @@ export class Voice {
       peer.sendNegotiationPending = false;
       void peer.transceiver.sender.replaceTrack(null).catch(() => undefined);
     }
+    if (this.stream) sfx.reset();
     this.stream?.getTracks().forEach((track) => track.stop());
     this.stream = null;
     this.localAnalyser = null;
-    setAudioSession('playback');
+    setMicOpen(false);
     this.emit({ active: false, muted: false });
     this.publishPeers();
   }
@@ -544,6 +585,15 @@ export class Voice {
     audio.style.display = 'none';
     audio.srcObject = remote;
     document.body.appendChild(audio);
+    // Nothing in here pauses a voice element, so a pause is the OS: headphones
+    // pulled out (iOS and Android pause media rather than let it come out of
+    // the speaker), a headset button, an AirPod taken out. For music that is a
+    // courtesy worth keeping until the next tap; for a conversation it means
+    // someone is talking to you and you cannot hear them. Resume immediately,
+    // and if the browser refuses, `attemptPlay` raises the tap-to-listen prompt.
+    audio.onpause = () => {
+      if (this.peers.get(id)?.audio === audio) this.attemptPlay(this.peers.get(id)!);
+    };
 
     const peer: Peer = {
       id,
@@ -812,6 +862,7 @@ export class Voice {
     peer.pc.oniceconnectionstatechange = null;
     peer.remoteTrack = null;
     peer.remote.getTracks().forEach((track) => peer.remote.removeTrack(track));
+    peer.audio.onpause = null;
     peer.audio.srcObject = null;
     peer.audio.remove();
     peer.pc.close();
@@ -847,7 +898,7 @@ export class Voice {
    * was swapped for produced silence — the whole room inaudible, with no error
    * anywhere. Worse, `attemptPlay` still resolved (the element *was* playing,
    * just muted), so `playbackBlocked` stayed false and the UI reported voice as
-   * healthy. Output routing belongs to `setAudioSession`, which is the API
+   * healthy. Output routing belongs to `audioSession.ts`, which is the API
    * WebKit added for exactly this and which cannot silence anything when it is
    * unsupported.
    */
@@ -860,10 +911,12 @@ export class Voice {
         this.ctx = null;
       }
     }
-    setAudioSession(this.stream ? 'play-and-record' : 'playback');
+    applyAudioSession();
     if (!this.ctx) return;
     this.watchContext();
-    if (this.ctx.state === 'suspended') void this.ctx.resume().catch(() => undefined);
+    // Not just `suspended`: iOS parks a context in a non-standard `interrupted`
+    // state when headphones connect or disconnect, and only resume() clears it.
+    if (this.ctx.state !== 'running') void this.ctx.resume().catch(() => undefined);
   }
 
   private refreshPlaybackBlocked(): void {
@@ -882,11 +935,29 @@ export class Voice {
     window.addEventListener('pointerdown', this.wake);
     window.addEventListener('touchend', this.wake);
     window.addEventListener('click', this.wake);
+    // Keyboard players never tap, so a paused voice element or an interrupted
+    // context used to wait for a mouse click that might never come.
+    window.addEventListener('keydown', this.wake);
+    try {
+      navigator.mediaDevices?.addEventListener?.('devicechange', this.onDeviceChange);
+    } catch {
+      // No device enumeration; the gesture and lifecycle wakes still apply.
+    }
   }
 
   private unwatchLifecycle(): void {
     if (!this.lifecycleWatched) return;
     this.lifecycleWatched = false;
+    window.removeEventListener('keydown', this.wake);
+    try {
+      navigator.mediaDevices?.removeEventListener?.('devicechange', this.onDeviceChange);
+    } catch {
+      // Nothing was registered.
+    }
+    if (this.deviceChangeTimer !== null) {
+      window.clearTimeout(this.deviceChangeTimer);
+      this.deviceChangeTimer = null;
+    }
     document.removeEventListener('visibilitychange', this.wake);
     window.removeEventListener('pageshow', this.wake);
     window.removeEventListener('online', this.wake);
@@ -898,7 +969,6 @@ export class Voice {
   private wake = (): void => {
     if (document.visibilityState === 'hidden') return;
     this.ensureOutputContext();
-    if (this.ctx?.state === 'suspended') void this.ctx.resume().catch(() => undefined);
     const track = this.stream?.getAudioTracks()[0];
     if (track && (track.readyState === 'ended' || track.muted)) void this.recoverTrack();
     for (const peer of this.peers.values()) {
@@ -911,7 +981,7 @@ export class Voice {
     if (this.contextWatched) return;
     this.contextWatched = true;
     const wake = () => {
-      if (this.ctx?.state === 'suspended') void this.ctx.resume().catch(() => undefined);
+      if (this.ctx && this.ctx.state !== 'running') void this.ctx.resume().catch(() => undefined);
     };
     this.wakeContext = wake;
     document.addEventListener('visibilitychange', wake);

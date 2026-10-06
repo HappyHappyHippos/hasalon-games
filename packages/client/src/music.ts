@@ -13,6 +13,7 @@
 
 import type { GameId } from '@mg/shared';
 import { sfx } from './audio';
+import { setMusicAudible } from './audioSession';
 
 const SETTINGS_KEY = 'mg.music';
 /** Quiet enough to sit under a roomful of conversation on first launch. */
@@ -87,6 +88,49 @@ const DUCK_SCALE = 0.25;
  */
 const GESTURE_EVENTS = ['pointerdown', 'click', 'touchend', 'keydown'] as const;
 
+/**
+ * The slider is a position, the setting is a gain, and they are not the same
+ * number. Loudness is heard logarithmically, so a linear slider puts nearly all
+ * of its audible change in the bottom fifth and the rest of the travel sounds
+ * like nothing happening. Squaring spreads the change across the whole track.
+ *
+ * Stored settings stay a gain, so nobody's saved volume moves: the default 0.16
+ * simply sits at 40 on the slider instead of 16.
+ */
+export function sliderToVolume(position: number): number {
+  const p = Math.min(100, Math.max(0, position)) / 100;
+  return p * p;
+}
+
+export function volumeToSlider(volume: number): number {
+  return Math.round(Math.sqrt(Math.min(1, Math.max(0, volume))) * 100);
+}
+
+/**
+ * Whether `HTMLMediaElement.volume` does anything here.
+ *
+ * On iPhone and iPad it does not: the level is "always under the user's
+ * physical control", the setter is silently ignored and the getter always
+ * says 1. So on every phone in the family the volume slider moved and changed
+ * nothing, and the crossfade was a hard cut. Where this is false the element is
+ * routed through a Web Audio gain instead.
+ */
+let volumeSettable: boolean | null = null;
+function canSetElementVolume(): boolean {
+  if (volumeSettable === null) {
+    try {
+      const probe = new Audio();
+      probe.volume = 0.5;
+      volumeSettable = Math.abs(probe.volume - 0.5) < 0.01;
+    } catch {
+      volumeSettable = true;
+    }
+  }
+  return volumeSettable;
+}
+
+type NavigatorWithDevices = Navigator & { mediaDevices?: MediaDevices };
+
 interface MusicSettings {
   muted: boolean;
   volume: number;
@@ -103,6 +147,8 @@ class Music {
   private wanted: MusicTrack | null = null;
   private ducked = false;
   private fadeTimer: number | null = null;
+  /** The element a fade in flight is fading out, so cutting it short can release it. */
+  private fadeOutgoing: HTMLAudioElement | null = null;
   /**
    * Tracks that have failed to load more than once.
    *
@@ -117,6 +163,15 @@ class Music {
   private failures = new Map<MusicTrack, number>();
   /** Set while we're waiting on a gesture to satisfy the autoplay policy. */
   private gestureHooked = false;
+  private lifecycleWatched = false;
+  /**
+   * iOS only, see `canSetElementVolume`: the context the beds are routed
+   * through so their volume can be set at all, and each element's gain.
+   */
+  private graph: AudioContext | null = null;
+  private gains = new WeakMap<HTMLAudioElement, GainNode>();
+  /** The audio route changed under `graph`; rebuild it at the next gesture. */
+  private graphStale = false;
 
   get isMuted(): boolean {
     return this.settings.muted;
@@ -129,6 +184,7 @@ class Music {
   setMuted(muted: boolean): void {
     this.settings.muted = muted;
     saveSettings(this.settings);
+    this.publishAudible();
     if (muted) {
       this.stopAll();
       this.current = null;
@@ -140,19 +196,97 @@ class Music {
     }
   }
 
+  /**
+   * Also lifts the duck. The slider lives in the options menu, and the menu
+   * ducks the music to a quarter while it is open — so every change was heard
+   * at 25%, and dragging it end to end barely registered. Once you touch the
+   * volume you are listening for it; the duck returns the next time something
+   * asks for one.
+   */
   setVolume(volume: number): void {
     this.settings.volume = Math.min(1, Math.max(0, volume));
     saveSettings(this.settings);
-    const player = this.players[this.active];
-    if (player) player.volume = this.targetVolume();
+    this.ducked = false;
+    this.publishAudible();
+    this.applyLevel();
   }
 
   /** Drop to a murmur while a menu or a pause overlay is up. */
   duck(ducked: boolean): void {
     if (this.ducked === ducked) return;
     this.ducked = ducked;
+    this.applyLevel();
+  }
+
+  private applyLevel(): void {
     const player = this.players[this.active];
-    if (player) player.volume = this.targetVolume();
+    if (!player) return;
+    // A crossfade in flight would overwrite this on its next step; land it now
+    // so the change is heard immediately rather than after the fade.
+    this.finishFade();
+    this.setLevel(player, this.targetVolume());
+  }
+
+  private publishAudible(): void {
+    setMusicAudible(!this.settings.muted && this.settings.volume > 0);
+  }
+
+  private level(player: HTMLAudioElement): number {
+    const gain = this.gains.get(player);
+    return gain ? gain.gain.value : player.volume;
+  }
+
+  private setLevel(player: HTMLAudioElement, value: number): void {
+    const gain = this.gains.get(player);
+    if (gain) gain.gain.value = value;
+    else player.volume = value;
+  }
+
+  /** Put a new element behind a gain node where the element's own volume is dead. */
+  private route(player: HTMLAudioElement): void {
+    if (canSetElementVolume()) return;
+    if (!this.graph) {
+      const Ctor =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctor) return;
+      try {
+        this.graph = new Ctor();
+      } catch {
+        return;
+      }
+    }
+    try {
+      const source = this.graph.createMediaElementSource(player);
+      const gain = this.graph.createGain();
+      gain.gain.value = 0;
+      source.connect(gain).connect(this.graph.destination);
+      this.gains.set(player, gain);
+    } catch {
+      // Unroutable: it still plays, at whatever the hardware buttons say.
+    }
+  }
+
+  /** The graph exists and is not producing sound — the element alone is not enough. */
+  private graphAsleep(): boolean {
+    return !!this.graph && this.graph.state !== 'running';
+  }
+
+  /**
+   * Called from inside a gesture, the one place Safari will start a fresh
+   * context. Elements are bound to their context for good
+   * (`createMediaElementSource` works once per element), so the bed restarts on
+   * new elements rather than being re-plugged.
+   */
+  private rebuildGraph(): void {
+    const old = this.graph;
+    this.graph = null;
+    this.graphStale = false;
+    const wanted = this.wanted;
+    this.stopAll();
+    this.current = null;
+    if (old) void old.close().catch(() => undefined);
+    if (wanted) this.play(wanted);
   }
 
   play(track: MusicTrack): void {
@@ -174,6 +308,10 @@ class Music {
     // and the bed then stayed silent until some *other* track was requested.
     if (this.settings.muted || this.broken.has(track)) return;
     this.current = track;
+    this.publishAudible();
+    // Release a fade still in flight before choosing slots: its outgoing
+    // element sits in exactly the slot about to be reused.
+    this.finishFade();
 
     const next = (this.active + 1) % 2;
     const previous = this.players[this.active];
@@ -181,7 +319,8 @@ class Music {
     const player = new Audio(TRACKS[track]);
     player.loop = true;
     player.preload = 'auto';
-    player.volume = 0;
+    this.route(player);
+    this.setLevel(player, 0);
     player.onerror = () => {
       // No file, a codec this browser won't take, or a request that died on the
       // way. Only the first two are permanent, and we cannot tell them apart
@@ -193,8 +332,22 @@ class Music {
       if (this.current === track) this.current = null;
     };
 
+    // We never pause a bed except by releasing it, which detaches this first —
+    // so a pause that arrives here came from outside. Pulling headphones out is
+    // the common one (iOS and Android pause media rather than let it blare from
+    // the speaker), then an AirPod lifted from an ear, a headset button, or a
+    // phone call. Nothing used to restart it, so the music stayed off for the
+    // rest of the session. Wait for the next tap rather than resuming at once:
+    // the OS paused it to stop a sudden blast from the speaker, and that is
+    // worth respecting for exactly as long as it takes to touch the screen.
+    player.onpause = () => {
+      if (this.players[this.active] !== player || this.settings.muted) return;
+      this.resumeOnGesture();
+    };
+
     this.players[next] = player;
     this.active = next;
+    this.watchLifecycle();
 
     this.start(player);
     this.crossfade(player, previous);
@@ -243,6 +396,7 @@ class Music {
 
   stopAll(): void {
     this.clearFade();
+    this.fadeOutgoing = null;
     for (let i = 0; i < this.players.length; i++) {
       const player = this.players[i];
       if (!player) continue;
@@ -272,54 +426,110 @@ class Music {
    *   the one event guaranteed not to satisfy the policy.
    */
   private start(player: HTMLAudioElement): void {
-    const attempt = () => {
-      const promise = player.play();
-      if (!promise) return;
-      promise.catch(() => {
+    // With the iOS gain graph the element can be playing into a context that
+    // is not: one made on a phase change rather than a tap starts suspended,
+    // and an interruption leaves it `interrupted`. Both need a tap.
+    if (this.graphAsleep()) void this.graph!.resume().catch(() => undefined);
+    const promise = player.play();
+    if (!promise) return;
+    promise
+      .then(() => {
+        if (this.players[this.active] === player && this.graphAsleep()) this.resumeOnGesture();
+      })
+      .catch(() => {
         // A track that has since been swapped out should not keep queueing
         // retries; the newer one has its own.
         if (this.players[this.active] !== player) return;
-        if (this.gestureHooked) return;
-        this.gestureHooked = true;
-
-        const retry = (): void => {
-          for (const event of GESTURE_EVENTS) window.removeEventListener(event, retry);
-          this.gestureHooked = false;
-          const active = this.players[this.active];
-          if (active && !this.settings.muted) this.start(active);
-        };
-
-        for (const event of GESTURE_EVENTS) {
-          window.addEventListener(event, retry, { once: true });
-        }
+        this.resumeOnGesture();
       });
+  }
+
+  private resumeOnGesture(): void {
+    if (this.gestureHooked) return;
+    this.gestureHooked = true;
+
+    const retry = (): void => {
+      for (const event of GESTURE_EVENTS) window.removeEventListener(event, retry);
+      this.gestureHooked = false;
+      if (this.settings.muted) return;
+      if (this.graphStale) {
+        this.rebuildGraph();
+        return;
+      }
+      const active = this.players[this.active];
+      if (active && (active.paused || this.graphAsleep())) this.start(active);
     };
-    attempt();
+
+    for (const event of GESTURE_EVENTS) {
+      window.addEventListener(event, retry, { once: true });
+    }
+  }
+
+  /**
+   * Coming back to the tab after a call or an interruption is not a gesture,
+   * but it is when the browser most often lets a paused bed start again.
+   *
+   * A device change matters only to the iOS gain graph, for the same reason as
+   * `audio.ts:reset`: headphones connecting changes the hardware rate under a
+   * running context, which then plays garble or nothing.
+   */
+  private watchLifecycle(): void {
+    if (this.lifecycleWatched) return;
+    this.lifecycleWatched = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || this.settings.muted) return;
+      const active = this.players[this.active];
+      if (active && (active.paused || this.graphAsleep())) this.start(active);
+    });
+    try {
+      (navigator as NavigatorWithDevices).mediaDevices?.addEventListener?.('devicechange', () => {
+        if (!this.graph) return;
+        this.graphStale = true;
+        this.resumeOnGesture();
+      });
+    } catch {
+      // No device enumeration; interruptions are still resumed on a tap.
+    }
   }
 
   private crossfade(incoming: HTMLAudioElement, outgoing: HTMLAudioElement | null): void {
-    this.clearFade();
+    this.finishFade();
+    this.fadeOutgoing = outgoing;
 
-    const target = this.targetVolume();
-    const from = outgoing?.volume ?? 0;
+    const from = outgoing ? this.level(outgoing) : 0;
     const steps = Math.max(1, Math.round(FADE_MS / FADE_STEP_MS));
     let step = 0;
 
     this.fadeTimer = window.setInterval(() => {
       step += 1;
       const t = Math.min(1, step / steps);
-      incoming.volume = target * t;
-      if (outgoing) outgoing.volume = from * (1 - t);
+      // The target is read every step, not captured, so a duck or a volume
+      // change that lands mid-fade is where the fade ends up.
+      this.setLevel(incoming, this.targetVolume() * t);
+      if (outgoing) this.setLevel(outgoing, from * (1 - t));
 
       if (t < 1) return;
-
-      this.clearFade();
-      if (outgoing) {
-        release(outgoing);
-        const index = this.players.indexOf(outgoing);
-        if (index !== -1) this.players[index] = null;
-      }
+      this.finishFade();
     }, FADE_STEP_MS);
+  }
+
+  /**
+   * Cut a fade short and release whatever was fading out.
+   *
+   * Stopping the timer alone is not enough. Two track changes inside one fade
+   * (lobby, then straight into a match) used to clear the timer and then
+   * overwrite the outgoing element's slot without releasing it — so the old bed
+   * kept playing underneath the new one for the rest of the session, at
+   * whatever level the fade had reached, with no reference left to stop it.
+   */
+  private finishFade(): void {
+    this.clearFade();
+    const outgoing = this.fadeOutgoing;
+    this.fadeOutgoing = null;
+    if (!outgoing) return;
+    release(outgoing);
+    const index = this.players.indexOf(outgoing);
+    if (index !== -1) this.players[index] = null;
   }
 
   private clearFade(): void {
@@ -340,6 +550,7 @@ class Music {
  */
 function release(player: HTMLAudioElement): void {
   player.onerror = null;
+  player.onpause = null;
   player.pause();
   player.removeAttribute('src');
   player.load();

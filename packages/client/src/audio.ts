@@ -21,11 +21,27 @@ interface ToneOptions {
   delay?: number;
 }
 
+/**
+ * Events that count as a user gesture for starting audio. `click` and
+ * `touchend` matter for the same reason as in `music.ts`: iOS grants audio
+ * activation on those and not on `pointerdown`.
+ */
+const GESTURE_EVENTS = ['pointerdown', 'click', 'touchend', 'keydown'] as const;
+
+type NavigatorWithDevices = Navigator & { mediaDevices?: MediaDevices };
+
 class Sfx {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private noise: AudioBuffer | null = null;
   private muted = loadMuted();
+  /**
+   * The output route changed under the context — headphones plugged in or
+   * pulled out, AirPods connecting, or the microphone flipping a Bluetooth
+   * headset into its call profile. Rebuilt at the next gesture, see `reset`.
+   */
+  private stale = false;
+  private watching = false;
 
   get isMuted(): boolean {
     return this.muted;
@@ -42,22 +58,105 @@ class Sfx {
   }
 
   /**
+   * Throw the context away after the audio route changes; the next gesture
+   * builds a fresh one on the new device.
+   *
+   * Headphones are the reason this exists. On iPhone, connecting AirPods, or
+   * opening the microphone while they are in (which switches them to their
+   * low-rate call profile and back again when it closes), changes the hardware
+   * sample rate under a running context — and WebKit's answer is a context that
+   * stays `running` and plays silence or garble for the rest of the session.
+   * A new context opens on whatever the route is now.
+   *
+   * Deferred to a gesture rather than done here, because Safari starts a fresh
+   * context only from inside one: rebuilding from a `devicechange` would trade a
+   * garbled context for a suspended one. In a match the next tap is a moment
+   * away, and a button press plays its click on the new context.
+   */
+  reset(): void {
+    this.stale = true;
+  }
+
+  private build(): AudioContext | null {
+    const Ctor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return null;
+    try {
+      this.ctx = new Ctor();
+    } catch {
+      // Too many contexts, or audio hardware unavailable. Silence, not a crash.
+      this.ctx = null;
+      return null;
+    }
+    this.master = this.ctx.createGain();
+    this.master.gain.value = this.muted ? 0 : 0.5;
+    this.master.connect(this.ctx.destination);
+    this.noise = null;
+    this.stale = false;
+    this.watch();
+    return this.ctx;
+  }
+
+  private rebuild(): void {
+    const old = this.ctx;
+    this.ctx = null;
+    this.master = null;
+    this.noise = null;
+    if (old) void old.close().catch(() => undefined);
+    this.build();
+  }
+
+  /**
+   * Anything but `running` gets a resume, not just `suspended`. iOS Safari puts
+   * a context in a non-standard `interrupted` state when the audio route
+   * changes or a call or Siri takes the session, and the old `=== 'suspended'`
+   * check never woke it from that: one pair of earbuds connected mid-session
+   * and every sound effect was gone until a reload.
+   */
+  private wake(): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state === 'running') return;
+    if (ctx.state === 'closed') {
+      this.rebuild();
+      return;
+    }
+    void ctx.resume().catch(() => undefined);
+  }
+
+  /** Installed once, on the first context: every gesture re-checks the output. */
+  private watch(): void {
+    if (this.watching) return;
+    this.watching = true;
+
+    const onGesture = (): void => {
+      if (this.muted || !this.ctx) return;
+      if (this.stale) this.rebuild();
+      else this.wake();
+    };
+    for (const event of GESTURE_EVENTS) {
+      window.addEventListener(event, onGesture, { capture: true, passive: true });
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') this.wake();
+    });
+    try {
+      (navigator as NavigatorWithDevices).mediaDevices?.addEventListener?.('devicechange', () =>
+        this.reset(),
+      );
+    } catch {
+      // No device enumeration; route changes are still caught as interruptions.
+    }
+  }
+
+  /**
    * Browsers refuse to start audio before a gesture, so the context is built
    * on first use and nudged awake each time.
    */
   private ready(): AudioContext | null {
     if (this.muted) return null;
-    if (!this.ctx) {
-      const Ctor =
-        window.AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctor) return null;
-      this.ctx = new Ctor();
-      this.master = this.ctx.createGain();
-      this.master.gain.value = 0.5;
-      this.master.connect(this.ctx.destination);
-    }
-    if (this.ctx.state === 'suspended') void this.ctx.resume();
+    if (!this.ctx && !this.build()) return null;
+    this.wake();
     return this.ctx;
   }
 
