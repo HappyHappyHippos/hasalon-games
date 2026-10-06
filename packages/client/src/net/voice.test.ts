@@ -41,12 +41,18 @@ class FakeAudio {
   style = { display: '' };
   srcObject: FakeStream | null = null;
   paused = true;
+  onpause: (() => void) | null = null;
 
   setAttribute(): void {}
   remove(): void {}
   play(): Promise<void> {
     this.paused = false;
     return Promise.resolve();
+  }
+  /** What the OS does when headphones are pulled out. */
+  pause(): void {
+    this.paused = true;
+    this.onpause?.();
   }
 }
 
@@ -158,7 +164,9 @@ function fakeDescription(type: RTCSdpType): RTCSessionDescription {
 class FakeWindow extends EventTarget {
   AudioContext = undefined;
   setTimeout = windowlessSetTimeout;
-  clearTimeout = clearTimeout;
+  // Looked up per call, like `setTimeout`, so `vi.useFakeTimers()` after
+  // construction still clears the fake timer it scheduled.
+  clearTimeout = (id?: number): void => clearTimeout(id);
   setInterval = setInterval;
   clearInterval = clearInterval;
 }
@@ -170,12 +178,16 @@ function windowlessSetTimeout(handler: TimerHandler, timeout?: number): number {
 class FakeDocument extends EventTarget {
   visibilityState: DocumentVisibilityState = 'visible';
   body = { appendChild: vi.fn() };
+  audios: FakeAudio[] = [];
   createElement(): FakeAudio {
-    return new FakeAudio();
+    const audio = new FakeAudio();
+    this.audios.push(audio);
+    return audio;
   }
 }
 
 const getUserMedia = vi.fn<() => Promise<MediaStream>>();
+let mediaDevices: EventTarget & { getUserMedia: typeof getUserMedia };
 
 beforeEach(() => {
   FakePeerConnection.instances = [];
@@ -183,7 +195,8 @@ beforeEach(() => {
   getUserMedia.mockResolvedValue(new FakeStream([new FakeTrack()]) as unknown as MediaStream);
   vi.stubGlobal('window', new FakeWindow());
   vi.stubGlobal('document', new FakeDocument());
-  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+  mediaDevices = Object.assign(new EventTarget(), { getUserMedia });
+  vi.stubGlobal('navigator', { mediaDevices });
   vi.stubGlobal('MediaStream', FakeStream);
   vi.stubGlobal('RTCPeerConnection', FakePeerConnection);
   vi.stubGlobal('sessionStorage', {
@@ -274,6 +287,136 @@ describe('Voice lifecycle', () => {
     voice.setDeaf(true);
     expect(pc.closed).toBe(true);
     expect(voice.getSnapshot()).toMatchObject({ deaf: true, peers: {} });
+    voice.stop();
+  });
+});
+
+/** iOS: whether this page stops other apps' audio, e.g. Spotify. */
+describe('Voice audio session', () => {
+  it('lets other apps keep playing while only listening, and takes the session for the mic', async () => {
+    const audioSession = { type: 'auto' };
+    vi.stubGlobal('navigator', { mediaDevices, audioSession });
+    const voice = new Voice();
+    voice.prepare('b');
+    await voice.syncPeers(['a']);
+
+    // Every tap in a room used to write `playback`, which stops Spotify.
+    window.dispatchEvent(new Event('click'));
+    expect(audioSession.type).toBe('ambient');
+
+    await voice.start('b');
+    expect(audioSession.type).toBe('play-and-record');
+    voice.stopMic();
+    expect(audioSession.type).toBe('ambient');
+    voice.stop();
+  });
+
+  it('releases the session when microphone permission is denied', async () => {
+    const audioSession = { type: 'auto' };
+    vi.stubGlobal('navigator', { mediaDevices, audioSession });
+    getUserMedia.mockRejectedValueOnce(new DOMException('no', 'NotAllowedError'));
+    const voice = new Voice();
+
+    await voice.start('b');
+    expect(audioSession.type).toBe('ambient');
+    voice.stop();
+  });
+});
+
+/** Headphones arriving and leaving mid-call: the route changes under live media. */
+describe('Voice device changes', () => {
+  it('re-opens the microphone on the new default device without renegotiating', async () => {
+    vi.useFakeTimers();
+    const voice = new Voice();
+    voice.prepare('b');
+    await voice.syncPeers(['a']);
+    const pc = FakePeerConnection.instances[0]!;
+    await voice.start('b');
+    const first = pc.sender!.track;
+    const headset = new FakeTrack();
+    getUserMedia.mockResolvedValueOnce(new FakeStream([headset]) as unknown as MediaStream);
+
+    // A Bluetooth headset registers several endpoints; one re-open is enough.
+    mediaDevices.dispatchEvent(new Event('devicechange'));
+    mediaDevices.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(pc.sender!.track).toBe(headset);
+    expect(first!.readyState).toBe('ended');
+    expect(FakePeerConnection.instances).toEqual([pc]);
+    expect(pc.closed).toBe(false);
+    expect(voice.getSnapshot().active).toBe(true);
+    voice.stop();
+    vi.useRealTimers();
+  });
+
+  it('keeps a muted speaker muted across the swap', async () => {
+    vi.useFakeTimers();
+    const voice = new Voice();
+    voice.prepare('b');
+    await voice.syncPeers(['a']);
+    await voice.start('b');
+    voice.setMuted(true);
+    const headset = new FakeTrack();
+    getUserMedia.mockResolvedValueOnce(new FakeStream([headset]) as unknown as MediaStream);
+
+    mediaDevices.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+
+    expect(headset.enabled).toBe(false);
+    voice.stop();
+    vi.useRealTimers();
+  });
+
+  it('retries while a headset is still switching into its call profile', async () => {
+    vi.useFakeTimers();
+    const voice = new Voice();
+    voice.prepare('b');
+    await voice.syncPeers(['a']);
+    const pc = FakePeerConnection.instances[0]!;
+    await voice.start('b');
+    const headset = new FakeTrack();
+    getUserMedia
+      .mockRejectedValueOnce(new DOMException('busy', 'NotReadableError'))
+      .mockResolvedValueOnce(new FakeStream([headset]) as unknown as MediaStream);
+
+    mediaDevices.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(3_000);
+    await settle();
+
+    expect(pc.sender!.track).toBe(headset);
+    voice.stop();
+    vi.useRealTimers();
+  });
+
+  it('does not open a microphone for a listener when devices change', async () => {
+    vi.useFakeTimers();
+    const voice = new Voice();
+    voice.prepare('b');
+    await voice.syncPeers(['a']);
+
+    mediaDevices.dispatchEvent(new Event('devicechange'));
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(getUserMedia).not.toHaveBeenCalled();
+    voice.stop();
+    vi.useRealTimers();
+  });
+
+  it('resumes a voice the OS paused when headphones were pulled out', async () => {
+    const voice = new Voice();
+    voice.prepare('b');
+    await voice.syncPeers(['a']);
+    const audio = (document as unknown as FakeDocument).audios[0]!;
+    await audio.play();
+
+    audio.pause();
+    await settle();
+
+    expect(audio.paused).toBe(false);
     voice.stop();
   });
 });
