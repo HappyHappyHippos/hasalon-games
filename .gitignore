@@ -19,3 +19,9 @@ coverage/
 *.tmp.js
 *.tmp.svg
 *.tmp.png
+
+# Oracle stack: built zip, the SSH key packed into it, local terraform state
+deploy/oracle/dist/
+deploy/oracle/authorized_keys
+deploy/oracle/.terraform/
+deploy/oracle/*.tfstate*

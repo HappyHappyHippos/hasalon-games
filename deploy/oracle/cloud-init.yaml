@@ -1,0 +1,18 @@
+#cloud-config
+# Rendered by main.tf's templatefile(). Each file travels base64-encoded so
+# neither YAML nor Terraform's ${} interpolation ever looks inside a script.
+write_files:
+  - path: /usr/local/sbin/hasalon-bootstrap
+    permissions: '0755'
+    encoding: b64
+    content: ${bootstrap}
+  - path: /usr/local/bin/hasalon-deploy
+    permissions: '0755'
+    encoding: b64
+    content: ${deploy}
+  - path: /etc/hasalon/Caddyfile
+    permissions: '0644'
+    encoding: b64
+    content: ${caddyfile}
+runcmd:
+  - [/usr/local/sbin/hasalon-bootstrap]
