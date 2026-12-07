@@ -1,6 +1,6 @@
 #cloud-config
 # Rendered by main.tf's templatefile(). Each file travels base64-encoded so
-# neither YAML nor Terraform's ${} interpolation ever looks inside a script.
+# neither YAML nor Terraform's template interpolation looks inside a script.
 write_files:
   - path: /usr/local/sbin/hasalon-bootstrap
     permissions: '0755'
