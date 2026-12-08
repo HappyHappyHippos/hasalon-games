@@ -18,8 +18,8 @@ go; the id is still `dirt`), **Achtung die Kurve**
 or English), **Broken Telephone** (2–8 player draw/guess chains) and **Meme Machine**.
 
 npm workspaces monorepo. Git repo with `origin` at
-`github.com/HappyHappyHippos/hasalon-games` (public), deployed on Railway at
-https://hasalon-games-production.up.railway.app — see **Deployment** below.
+`github.com/HappyHappyHippos/hasalon-games` (public), deployed on a free Oracle
+Cloud VM in Jerusalem (addresses in `deploy/README.md`) — see **Deployment** below.
 
 ## Commands
 
@@ -52,16 +52,19 @@ Production smoke test: `PORT=3900 node packages/server/dist/server.js`, then
 
 ## Deployment
 
-**Two branches, two Railway services, both wired permanently. Nothing is
-repointed by hand.**
+**One free Oracle Cloud VM in Jerusalem runs both environments. Nothing is
+repointed by hand.** [`deploy/README.md`](deploy/README.md) is the runbook and
+`deploy/oracle/` is everything on the box. Railway was cancelled in December
+2026; there is no Railway anything any more.
 
-| Branch | Service | URL | Who's on it |
-|---|---|---|---|
-| `dev` | `hasalon-dev` | https://hasalon-dev-dev.up.railway.app | Us, playtesting |
-| `main` | production | https://hasalon-games-production.up.railway.app | Family |
+| Branch | Container | Who's on it |
+|---|---|---|
+| `dev` | `hasalon-dev` (127.0.0.1:3002, `dev.<ip-dashed>.sslip.io` or `<ip>:8443`) | Us, playtesting |
+| `main` | `hasalon-main` (127.0.0.1:3001, `<ip-dashed>.sslip.io` or `<ip>`) | Family |
 
-**Merging is the deploy.** Each service builds from its branch automatically, so
-there is no deploy command in either direction:
+**Merging is the deploy.** The box polls GitHub every minute
+(`hasalon-deploy.timer`) and rebuilds whichever branch moved, so there is no
+deploy command in either direction and no secret in GitHub:
 
 ```bash
 git checkout dev && git merge --no-ff <branch> && git push    # deploys dev
@@ -73,36 +76,16 @@ controls, netcode, tuning, voice — goes to `dev` first and gets played on a re
 phone there. `main` is production and the people using it are family, not
 testers.
 
-Do not run `railway service source connect` to point a service at a feature
-branch. That workflow is gone: merge into `dev` instead. (It used to print
-"ServiceInstance not found" and succeed anyway, which is exactly the kind of
-thing worth not having in the loop.)
-
-`railway.json` at the repo root holds the deploy config (Dockerfile builder,
-`/healthz` healthcheck, `numReplicas: 1`, `sleepApplication: true`); change it
-there and commit rather than in the dashboard. `fly.toml` is a leftover
-alternative — configured, nothing deployed to it.
-
-`railway status` / `railway logs` / `railway usage` for the current state.
-**Every one of those targets whichever environment the CLI last selected**, so
-say which you mean before trusting the answer:
+**Never assume a push deployed.** A failed build leaves the old container
+serving (and is not retried until the branch moves), so a merge can land and
+the site keep serving yesterday. Each container carries the commit it runs as
+its `hasalon.commit` label; compare it to `git rev-parse origin/<branch>`:
 
 ```bash
-railway environment dev && railway service hasalon-dev
-railway environment production
+ssh -i ~/.ssh/hasalon_oracle ubuntu@<ip> "sudo docker ps --format '{{.Names}} {{.Label \"hasalon.commit\"}}'"
 ```
 
-The README's "Deploying" section has the full runbook.
-
-**The GitHub→Railway webhook has silently stopped firing before.** Two merges to
-`main` produced no build at all — not a failed one, *no deployment attempted* —
-and prod kept serving a commit from hours earlier while everything looked
-healthy. Now that a merge is the entire deploy for *both* environments, this is
-the failure mode to watch: a merge that lands, a branch that looks shipped, and
-an instance still serving yesterday. Never assume a push deployed. Check
-`railway status --json | .latestDeployment.meta.commitHash` against
-`git rev-parse HEAD`, or `railway deployment list` for whether a build even
-started. `railway up` deploys from the CLI when the webhook is dead.
+`sudo journalctl -u hasalon-deploy` on the box has the build output.
 
 **`/healthz` cannot tell you which build is running.** It returns byte-identical
 JSON in every version, so a poll loop waiting for it to "come back" passes
@@ -111,27 +94,23 @@ version, probe the protocol: send a current-version `join` for a nonexistent
 room and read the error — `NO_SUCH_ROOM` means the new build, `BAD_VERSION`
 means you are still talking to the old one. `npm run smoke` does this properly.
 
-Deployment-specific traps, all of which have bitten once:
+Deployment traps:
 
-- **Replica count must stay 1.** Rooms are in memory; two replicas means two
-  friends land on different instances and never see each other. `railway.json`
-  covers ordinary deploys, but region scaling bypasses it.
-- **`railway scale` treats region aliases as distinct rows.** `railway scale
-  us-west=0 eu-west=1` did *not* drain the existing `sfo` replica — it added a
-  second one, silently. Zero the region by the exact name `railway status`
-  prints (`railway scale sfo=0`), then re-read the printed `replicas:` line to
-  confirm. Trust the output, not the arguments.
-- **`railway status` says `Online` (healthy) or `Sleeping` (idle), never
-  `Success`.** A poll loop waiting for `Success`/`Deployed` never terminates.
-  Match `Online|Sleeping|Failed|Crashed` — including the failure states, or a
-  crashloop is indistinguishable from a slow build.
-- **App sleeping is deliberately on.** It won't sleep mid-game (an open
-  WebSocket counts as activity), but sleeping wipes all room codes, so a link
-  shared and left idle for an hour is dead. Cold start is ~1.7s.
+- **One container per environment.** Rooms are in memory; two copies means two
+  friends with the same code never see each other. `hasalon-deploy` replaces,
+  never adds.
+- **Two firewalls.** The VCN security list (`main.tf`) *and* the instance's
+  iptables (`bootstrap.sh`) must both allow a port; Oracle images drop
+  everything but SSH by default.
+- **Oracle may stop an idle Always Free VM** after a quiet week unless the
+  account is Pay As You Go. If the whole site is down, check that first.
+- **Editing `deploy/oracle/*` does not change the running box** — cloud-init
+  ran once at first boot. Copy changed scripts over by hand (see the runbook).
+  The `Box` workflow tests them, including `hasalon-deploy.sh` for real.
 - **A green Docker build proves nothing about WebSockets** — the proxy is what
-  breaks. Verify with `npm run smoke` (two real clients through create/join/
-  ready, also reports round-trip latency) and `curl <host>/healthz` for live
-  `rooms`/`clients` counts. Don't verify with two browser tabs (see the
+  breaks. Verify with `npm run smoke -- <site>` (two real clients through
+  create/join/ready, also reports round-trip latency) and `curl <site>/healthz`
+  for live `rooms`/`clients` counts. Don't verify with two browser tabs (see the
   localStorage gotcha below).
 
 ## Architecture

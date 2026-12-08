@@ -62,8 +62,8 @@ npm run build
 ```bash
 npm run smoke        # two real WS clients against a running deploy
 npm run audit:voice  # two real local browsers with fake microphones and RTP assertions
-npm run audit:voice -- https://hasalon-dev-dev.up.railway.app  # same audit against dev
-npm run probe:turn -- https://hasalon-dev-dev.up.railway.app  # relay-only deployed probe
+npm run audit:voice -- https://dev.<ip-dashed>.sslip.io  # same audit against dev
+npm run probe:turn -- https://dev.<ip-dashed>.sslip.io  # relay-only deployed probe
 ```
 
 `npm start` runs the production build (server + built client on one port).
@@ -203,9 +203,8 @@ carrier-grade NAT — which is the norm on Israeli mobile networks. Create a TUR
 key under Cloudflare → Realtime → TURN (the free allowance is 1000 GB/month,
 far past a family game) and set both on **every** environment, `dev` included:
 
-```bash
-railway variables --set CF_TURN_KEY_ID=xxx --set CF_TURN_KEY_TOKEN=yyy
-```
+On the box they go in `/etc/hasalon/main.env` and `/etc/hasalon/dev.env`
+(see [`deploy/README.md`](deploy/README.md#secrets-and-settings)).
 
 Without them the authenticated `GET /ice` endpoint returns public STUN only and
 the voice UI reports that relay coverage is unavailable. Direct calls may still
@@ -216,7 +215,7 @@ made a broken deployment look healthy.
 
 `/ice` requires the current room code, player id and resume token in request
 headers. Never paste the long-lived Cloudflare token into chat, source, logs or a
-client bundle; set it directly in Railway. Use separate TURN keys for dev and
+client bundle; set it directly in the env file on the box. Use separate TURN keys for dev and
 production, and configure production only after the dev device matrix passes.
 
 ### Usage logging
@@ -224,39 +223,33 @@ production, and configure production only after the dev device matrix passes.
 Who plays, when, which games hold them and what breaks — at `/admin`, behind
 `ADMIN_TOKEN`. No third-party analytics, no cookies, no tracking script, and no
 SDK tying this to any host: events are one line of JSON each, written to stdout
-(which every platform collects for free) and to a file (which is what the
-dashboard reads back after a restart).
+and to a file (which is what the dashboard reads back after a restart).
 
-```bash
-railway variables --set ADMIN_TOKEN="$(openssl rand -hex 16)"
-```
+On the server each environment gets a random `ADMIN_TOKEN` at first boot, in
+`/etc/hasalon/<branch>.env`, and a Docker volume at `/app/data`, so the history
+survives a redeploy. [`docs/analytics.md`](docs/analytics.md) is the field
+reference.
 
-Both environments have `ADMIN_TOKEN` set and a volume mounted at `/app/data`, so
-the history survives a redeploy — without that volume the log would be as
-ephemeral as the rooms. [`docs/analytics.md`](docs/analytics.md) is the field
-reference; it covers recreating the volume and what moving to AWS or Google
-Cloud would change (one environment variable, at most).
+### Where it runs
 
-> **Moving to Israel.** Every player is in Israel and Railway has no Middle East
-> region — EU West measures ~114 ms median round trip, against ~10–20 ms for a
-> box in-country. That gap is worth more than any netcode change, because
-> prediction and jitter buffering can only *hide* distance, never remove it.
-> [`deploy/README.md`](deploy/README.md) is the runbook for a self-hosted box
-> (Oracle Cloud's free Jerusalem region, or Vultr Tel Aviv); the Railway deploy
-> below stays up until that is proven.
+One free Oracle Cloud VM in Jerusalem runs both environments.
+[`deploy/README.md`](deploy/README.md) is the whole runbook: standing it up,
+how it deploys, and what bites. It moved there from Railway (EU West, ~114 ms
+from the players, and paid) in December 2026. The box is ~10–20 ms away, and
+that gap is worth more than any netcode change.
 
 ### Branches and environments
 
-Two long-lived branches, one Railway service each, both wired up permanently.
-Nothing is ever repointed by hand.
+Two long-lived branches, one container each on the box, both permanent.
 
-| Branch | Railway service | URL | Who's on it |
-|---|---|---|---|
-| `dev` | `hasalon-dev` | https://hasalon-dev-dev.up.railway.app | Us, playtesting |
-| `main` | production | https://hasalon-games-production.up.railway.app | Family |
+| Branch | URL | Who's on it |
+|---|---|---|
+| `dev` | `https://dev.<ip-with-dashes>.sslip.io` | Us, playtesting |
+| `main` | `https://<ip-with-dashes>.sslip.io` | Family |
 
-**Work on a branch, merge to `dev`, and it deploys itself.** The `dev` service
-builds from the `dev` branch automatically, so a merge is the whole deploy step:
+**Work on a branch, merge to `dev`, and it deploys itself.** The box checks
+GitHub every minute and rebuilds whichever branch moved, so a merge is the whole
+deploy step:
 
 ```bash
 git checkout dev && git merge --no-ff <branch> && git push
@@ -275,107 +268,6 @@ git checkout main && git merge --no-ff dev && git push
 ```
 
 There is no deploy command in either direction — the push is the deploy.
-
-### Live deployment (Railway)
-
-| | |
-|---|---|
-| Repo | https://github.com/HappyHappyHippos/hasalon-games |
-| Railway project | `hasalon-games` (workspace *Ohad's Projects*) |
-| Region | EU West, **1 replica** per service |
-
-`railway.json` at the repo root is the source of truth for deploy config
-(Dockerfile builder, `/healthz` healthcheck, one replica, app sleeping) — change
-it there and commit, rather than clicking in the dashboard, or the next person
-won't know why the service behaves the way it does.
-
-Useful checks:
-
-```bash
-railway status
-```
-
-```bash
-railway logs
-```
-
-```bash
-railway usage
-```
-
-### Railway gotchas
-
-These each cost real debugging time. Read before touching the service.
-
-**Never let the replica count exceed 1.** Rooms are in memory, so a second
-replica means two friends can land on different instances and never see each
-other. `numReplicas: 1` in `railway.json` covers normal deploys, but scaling by
-region bypasses it — see below.
-
-**`railway scale` treats region aliases as separate entries.** The service was
-created in `sfo`. Running `railway scale us-west=0 eu-west=1` did *not* drain it
-— Railway kept `sfo` and `us-west` as distinct rows and the service silently
-went to **2 replicas**. Zeroing the region by the exact name shown in
-`railway status` is what actually works:
-
-```bash
-railway scale sfo=0
-```
-
-Always re-read the printed `replicas:` line afterwards. It tells you the truth;
-the command's arguments don't.
-
-**App sleeping is on** (`sleepApplication` in `railway.json`). The service scales
-to zero when idle and wakes on the next request — cold start measured ~1.7s. It
-will *not* sleep mid-game, because an open WebSocket counts as activity; it only
-drops once the last player leaves. But when it does sleep, **every room code
-dies**, same as any restart. Share a link and then all walk away for an hour and
-you'll need a fresh room.
-
-**`railway status` reports `Online` when healthy and `Sleeping` when idle** —
-neither is `Success`. If you script a wait-for-deploy poll, match on those, and
-on `Failed`/`Crashed` too, or a crashloop looks identical to still-building.
-
-### Setting it up again from scratch
-
-```bash
-railway init -n hasalon-games
-```
-
-```bash
-railway add --service hasalon-games --repo HappyHappyHippos/hasalon-games --branch main
-```
-
-```bash
-railway domain
-```
-
-A public repo needs no GitHub App authorization; a private one does (install the
-Railway GitHub app on the org, or fall back to `railway up`, which uploads the
-working directory but gives up deploy-on-push).
-
-### Fly.io (alternative, configured but unused)
-
-`fly.toml` is still in the repo and works, though nothing is deployed there.
-
-```bash
-fly launch --no-deploy
-```
-
-```bash
-fly deploy
-```
-
-Edit `app` in `fly.toml` first — the name has to be unique. Same single-instance
-rule applies:
-
-```bash
-fly scale count 1
-```
-
-Render works from the same Dockerfile too. Note that Render's free tier spins
-down after inactivity and takes about a minute to come back, versus Railway's
-couple of seconds.
 
 ### Verifying a deploy
 
@@ -401,7 +293,7 @@ For a quick liveness check, `/healthz` returns `{"ok":true,"rooms":N,"clients":N
 where the counts are the fastest way to confirm a client actually connected:
 
 ```bash
-curl https://hasalon-games-production.up.railway.app/healthz
+curl https://<ip-dashed>.sslip.io/healthz
 ```
 
 Don't try to verify multiplayer with two browser tabs — see the localStorage and

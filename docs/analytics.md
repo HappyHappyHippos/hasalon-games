@@ -9,7 +9,7 @@ host it happens to be running on today.
 Open **`/admin`**. That is the whole interface.
 
 ```
-https://hasalon-games-production.up.railway.app/admin?key=YOUR_ADMIN_TOKEN
+https://<ip-dashed>.sslip.io/admin?key=YOUR_ADMIN_TOKEN
 ```
 
 The page aggregates the log live on every request — nothing is precomputed — and
@@ -118,12 +118,12 @@ The dashboard is `noindex`, `no-store`, and 404s without the token.
 ### Sinks — three, each answering a different question
 
 1. **stdout**, one JSON line per event. The *stream*, and the portability
-   guarantee: Railway, CloudWatch, Cloud Logging, Loki and `docker logs` all
+   guarantee: CloudWatch, Cloud Logging, Loki and `docker logs` all
    collect it with no configuration and no SDK. Analytics lines are bare JSON;
    everything else the server says is prefixed `[mg]`, so they separate with
    `grep '^{'`.
 2. **a file**, at `ANALYTICS_FILE`. The *store*, so the dashboard survives a
-   restart — which on Railway is every deploy and every wake from sleep.
+   restart — which is every deploy.
 3. **memory**. The *read model*: the dashboard aggregates from here and nowhere
    else, so there is one query path whether or not a file is configured. The
    file's only job is to refill it at boot.
@@ -134,28 +134,14 @@ Without a mounted volume the default path is inside the container and therefore
 ephemeral, which matches the rest of this server — rooms are in memory too.
 stdout still has everything, but the dashboard restarts empty. To keep it:
 
-- **Railway** — a volume mounted at `/app/data`. **Both environments already
-  have one**, so there is nothing to do; this is how to recreate it:
-
-  ```bash
-  railway environment production && railway service hasalon-games
-  railway volume add -m /app/data
-  ```
-
-  Two things about that command. It must be run from PowerShell rather than Git
-  Bash — MSYS rewrites `/app/data` into a Windows path before the CLI sees it,
-  and the error you get is the baffling `Mount path must start with a "/"`. And
-  there is no size flag: 5 GB is the Hobby plan's ceiling, applied
-  automatically. It is a cap, not a reservation — Railway bills storage actually
-  used, and a fresh ext4 volume reports ~82 MB of journal and metadata before
-  anything is written, which is the real floor at roughly a penny a month. The
-  log itself is about 24 KB per evening, so it never becomes the cost.
+- **The Oracle box** ([`deploy/README.md`](../deploy/README.md)) — each
+  environment's container mounts a Docker volume, `hasalon-<branch>-data`, at
+  `/app/data`. Already in place; `hasalon-deploy.sh` creates it. The history
+  kept on Railway did not move with the server.
 - **AWS** (ECS/Fargate) — an EFS access point at `/app/data`, or set
   `ANALYTICS_FILE` to a path on an EBS-backed instance.
 - **Google Cloud Run** — the filesystem is in-memory, so set `ANALYTICS_FILE=off`
   and read events out of Cloud Logging, which already has every line.
-- **A box in Israel** ([`deploy/README.md`](../deploy/README.md)) — it is just a
-  path on disk; nothing to do.
 
 Nothing in this feature knows what it is running on. There is no SDK, no vendor
 client and no outbound request — moving host changes one environment variable at

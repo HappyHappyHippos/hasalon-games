@@ -1,128 +1,141 @@
-# Self-hosting in Israel
+# Hosting: one free Oracle Cloud VM in Jerusalem
 
-Why this directory exists: **every player is in Israel, and Railway has no
-Middle East region.** The EU West deploy measures ~114 ms median round trip
-(min 95, p95 153). A box in Israel measures ~10–20 ms.
+Production (`main`) and playtesting (`dev`) run side by side on a single
+Always Free VM in Oracle Cloud's **Israel Central (Jerusalem)** region. It costs
+nothing, never sleeps, and is ~10–20 ms from the players instead of the
+~114 ms Railway's EU West measured. That distance is worth more than any
+netcode change: prediction and jitter buffering can only hide it.
 
-That difference is worth more than any netcode change. Client-side prediction,
-clock sync, jitter buffering and extrapolation all exist to hide distance —
-they cost complexity and they cannot give the distance back. Deploying near the
-players is the only thing that actually removes it.
+Everything is in [`oracle/`](oracle/):
 
-Nothing in the app is host-specific: rooms are in memory, there is no database,
-and the `Dockerfile` at the repo root builds everywhere.
-
-## Picking a box
-
-| Option | Region | Cost | Notes |
-|---|---|---|---|
-| **Oracle Cloud Always Free** | `il-jerusalem-1` | Free, permanently | Ampere ARM (2 OCPU / 12 GB since the June 2026 limit change), or the always-free AMD micro. A1.Flex capacity in Jerusalem is often exhausted — if `Out of host capacity` keeps coming back, take the AMD micro. |
-| **Vultr** | Tel Aviv | ~$5/mo | The fallback when Oracle capacity does not come through. |
-
-1 GB of RAM is ample. This is a Node process holding a handful of in-memory
-rooms; the tick loop is the only real work and it is a few percent of one core
-per match.
-
-The `node:22-alpine` base image is multi-arch, so ARM and x86 both build with no
-changes.
-
-## Standing it up
-
-Ports 80 and 443 must reach the box from the internet. On Oracle that means
-**both** an ingress rule on the VCN security list *and* opening them in the
-instance firewall — Oracle images ship with `iptables` rules that silently drop
-everything else, which is the single most common reason a new OCI box appears
-dead.
-
-```bash
-sudo apt update && sudo apt install -y docker.io docker-compose-v2 git
-sudo usermod -aG docker "$USER" && newgrp docker
-```
-
-Point your DNS A record at the box's public IP **before** starting Caddy — it
-requests a certificate on boot, and a failed ACME challenge backs off before it
-retries.
-
-```bash
-git clone https://github.com/HappyHappyHippos/hasalon-games.git ~/hasalon-games
-```
-
-```bash
-echo "SITE_ADDRESS=play.example.com" > ~/hasalon-games/deploy/.env
-```
-
-```bash
-cd ~/hasalon-games && docker compose -f deploy/docker-compose.yml up -d --build
-```
-
-## Deploying after that
-
-`.github/workflows/deploy.yml` restores push-to-deploy: it runs typecheck and
-the full test suite, then SSHes in, fast-forwards to `origin/main`, rebuilds and
-restarts. It needs four repository secrets:
-
-| Secret | Value |
+| File | What it is |
 |---|---|
-| `DEPLOY_HOST` | the box's IP or hostname for SSH |
-| `DEPLOY_USER` | the SSH user (`ubuntu` on Oracle images) |
-| `DEPLOY_SSH_KEY` | a private key whose public half is in that user's `authorized_keys` |
-| `DEPLOY_HOST_NAME` | the public hostname, for the post-deploy health check |
+| `main.tf` | A Resource Manager stack: network, firewall rules, the VM. |
+| `cloud-init.yaml` | First-boot payload; carries the three files below onto the VM. |
+| `bootstrap.sh` | Runs once at first boot: swap, firewall, Docker, Caddy, the deploy timer. |
+| `hasalon-deploy.sh` | Runs every minute: rebuilds an environment when its branch moves on GitHub. |
+| `Caddyfile` | HTTPS and the reverse proxy for both environments. |
+| `build-stack.ps1` | Packs the above, plus your SSH public key, into the zip Oracle takes. |
 
-The deploy job is **skipped until you set the repository variable
-`DEPLOY_ENABLED` to `true`** (Settings → Secrets and variables → Actions →
-Variables). Until then every push still runs typecheck and tests, and simply
-does not try to reach a box that is not there yet.
+## Standing it up (about 15 minutes, once)
 
-Manually, it is the same one-liner as the initial build:
+**1. Sign up** at <https://signup.cloud.oracle.com>. Choose **Israel Central
+(Jerusalem)** as the home region. The home region is permanent, and Always
+Free resources exist only in it. Oracle asks for a card to verify identity; the
+free tier does not charge it.
+
+**2. Build the stack zip** (needs `~/.ssh/hasalon_oracle.pub`; the script tells
+you how to make one if it is missing):
 
 ```bash
-cd ~/hasalon-games && git pull && docker compose -f deploy/docker-compose.yml up -d --build
+powershell -File deploy/oracle/build-stack.ps1
 ```
 
-The build runs on the box. That is slower than building in CI and pulling from a
-registry, but it needs no registry, no credentials and no cross-architecture
-build — and this is a party game site, not a service with a deploy budget.
+**3. Create the stack.** In the Oracle console: ☰ → Developer Services →
+Resource Manager → Stacks → **Create stack** → *My configuration* → *.Zip file*
+→ upload `deploy/oracle/dist/hasalon-oracle-stack.zip` → Next (the defaults are
+right) → Next → tick **Run apply** → Create.
+
+**4. Wait.** The apply job takes ~2 minutes and prints the addresses under
+*Outputs*. The VM then needs about 10 more minutes to install Docker and
+build both branches before the site answers.
+
+If the apply fails with **Out of host capacity**, the free ARM machines in
+Jerusalem are taken for now. Edit the stack's variables, set `shape` to
+`VM.Standard.E2.1.Micro` (the free 1 GB AMD machine; bootstrap adds swap for
+the build), and apply again. Or retry A1 later.
+
+**5. Keep it from being reclaimed.** Oracle may *stop* an Always Free VM that
+sits idle for a week (CPU, network and memory all under 20%), which describes a
+family game server between game nights. Upgrading the account to **Pay As You
+Go** (☰ → Billing → Upgrade and manage payment) removes that, and the Always
+Free resources stay free. Otherwise, if the site is down, start the instance
+again from the console. Its IP does not change.
+
+## How it deploys
+
+The box pulls; nothing pushes. Every minute `hasalon-deploy` asks GitHub what
+`main` and `dev` point at, and rebuilds whichever moved. **Merging is the
+deploy**, with no secrets in GitHub and nothing to repoint:
+
+| Branch | Container | Address |
+|---|---|---|
+| `main` | `hasalon-main` → 127.0.0.1:3001 | `https://<ip-with-dashes>.sslip.io`, or `https://<ip>` |
+| `dev` | `hasalon-dev` → 127.0.0.1:3002 | `https://dev.<ip-with-dashes>.sslip.io`, or `https://<ip>:8443` |
+
+Each environment has two addresses because each certificate can fail on its
+own. sslip.io is free wildcard DNS (`1-2-3-4.sslip.io` resolves to `1.2.3.4`),
+but Let's Encrypt's per-domain rate limit is shared by everyone using it, so an
+issuance can be refused for a few hours. The bare-IP address uses Let's
+Encrypt's 6-day IP certificates, which have no such neighbours. To use a real
+domain instead, point an A record at the box and add a block to the Caddyfile.
+
+A failed build leaves the previous container serving and is not retried until
+the branch moves again. Which commit is live:
+
+```bash
+ssh -i ~/.ssh/hasalon_oracle ubuntu@<ip> "sudo docker ps --format '{{.Names}} {{.Label \"hasalon.commit\"}}'"
+```
+
+Deploy logs, and deploying right now instead of within the minute:
+
+```bash
+ssh -i ~/.ssh/hasalon_oracle ubuntu@<ip> "sudo journalctl -u hasalon-deploy -n 50 --no-pager"
+```
+
+```bash
+ssh -i ~/.ssh/hasalon_oracle ubuntu@<ip> sudo hasalon-deploy
+```
+
+First-boot progress is in `/var/log/hasalon-bootstrap.log`.
+
+## Secrets and settings
+
+Each environment reads `/etc/hasalon/<branch>.env` on the box. Bootstrap writes
+`NODE_ENV` and a random `ADMIN_TOKEN` (which unlocks `/admin`). Voice relay
+needs `CF_TURN_KEY_ID` and `CF_TURN_KEY_TOKEN` added there; see the main
+README's environment table. Edit over SSH, then recreate the container:
+
+```bash
+ssh -i ~/.ssh/hasalon_oracle ubuntu@<ip> "sudo docker rm -f hasalon-main && sudo hasalon-deploy"
+```
+
+The usage log lives in the `hasalon-<branch>-data` Docker volume at
+`/app/data`, so it survives redeploys.
 
 ## Things that will bite
 
-**One replica, always.** Rooms are in memory with nothing shared between
-processes, so a second instance means two friends who typed the same code land
-on different servers and never see each other. Never pass `--scale app=`, and do
-not put a second box behind a load balancer without solving room affinity first.
+**One container per environment, always.** Rooms are in memory, so two copies
+of an environment means two friends with the same code never see each other.
+`hasalon-deploy` replaces the container; it never adds one.
 
-**Verifying a deploy with `/healthz` proves nothing about which build is
-running.** It returns byte-identical JSON across every version — a previous
-session spent an hour watching a stale instance answer `ok` happily. Probe the
-protocol version instead, which is what `npm run smoke` does:
+**`/healthz` cannot tell you which build is running.** It returns the same JSON
+in every version. Read the `hasalon.commit` label (above), or probe the protocol
+with `npm run smoke -- <site>`, which fails with `BAD_VERSION` against a stale
+build.
 
-```bash
-npm run smoke -- https://play.example.com
-```
+**Two firewalls.** The VCN security list (managed by `main.tf`) and the
+instance's own iptables (opened by `bootstrap.sh`) both have to allow a port.
+Oracle images ship iptables rules that drop everything but SSH, which is the
+most common reason a new OCI box looks dead.
 
-**No app sleeping here, and that is an upgrade.** Railway's `sleepApplication`
-scaled to zero when idle, and every wake wiped every room code — a link shared
-and left for an hour was dead. A always-on container has no such behaviour.
+**Caddy's certificates live in the `caddy_data` volume.** Delete it and Caddy
+re-requests from Let's Encrypt, which is rate-limited.
 
-**Caddy needs its `caddy_data` volume.** That is where the certificate lives.
-Delete it casually and you will re-request from Let's Encrypt, which is
-rate-limited to a handful of failures per hour per domain.
+**A changed public IP** (only if the instance is terminated and recreated, not
+on stop/start) needs `sudo hasalon-bootstrap` re-run, which rewrites the Caddy
+addresses. The links people have saved change with it.
 
-**Keep the Railway service alive for a week** after cutting over, so there is
-somewhere to point people if the new box misbehaves. Then tear it down —
-`railway.json` and `fly.toml` at the repo root both become dead config once
-this is the real deployment.
-
-## Confirming it was worth it
-
-The whole justification is the round-trip number, so measure it rather than
-assuming. From a few players' homes, on different ISPs:
+**Editing these files does not change a running box.** `main.tf` ignores
+changes to cloud-init after creation, because cloud-init only runs at first
+boot. To update the scripts on the box:
 
 ```bash
-npm run smoke -- https://play.example.com
+scp -i ~/.ssh/hasalon_oracle deploy/oracle/hasalon-deploy.sh ubuntu@<ip>:/tmp/ && ssh -i ~/.ssh/hasalon_oracle ubuntu@<ip> "sudo install -m 755 /tmp/hasalon-deploy.sh /usr/local/bin/hasalon-deploy"
 ```
 
-It reports min / median / p95 / jitter, plus how evenly the server is pacing
-its snapshots. Expect median well under 30 ms and jitter in the low single
-digits. If some ISP routes badly and comes back above ~30 ms, say so before
-simplifying the client's netcode — the adaptive machinery is earning its keep
-at that point.
+The `Box` GitHub workflow tests all of this without an Oracle account. It
+validates the stack, checks the rendered cloud-init carries each script byte
+for byte, parses the Caddyfile, and runs `hasalon-deploy.sh` for real, with
+`npm run smoke` against both containers. `bootstrap.sh` is the one piece it
+cannot run, because it would install Docker over the runner's own.

@@ -21,7 +21,7 @@ npm run build        # Vite client bundle + esbuild server bundle
 
 Before proposing a change as finished: `npm run typecheck && npm run lint && npm test && npm run build`.
 The production build is a separate gate: Vite/Rollup catches module-export and
-bundle errors that an interrupted local workflow can otherwise send to Railway.
+bundle errors that an interrupted local workflow can otherwise send to the box.
 
 ## Five things that catch people out
 
@@ -43,9 +43,9 @@ bundle errors that an interrupted local workflow can otherwise send to Railway.
 4. **Each game copies `rng.ts` on purpose.** The duplication is the isolation.
    Never import another game's.
 
-5. **Merge to `dev` and playtest before `main`.** Railway builds `dev` from the
-   `dev` branch and production from `main`, both automatically — a merge *is*
-   the deploy. Anything that changes how a game feels goes through `dev` first
+5. **Merge to `dev` and playtest before `main`.** The Oracle box builds `dev`
+   from the `dev` branch and production from `main`, both automatically within
+   a minute — a merge *is* the deploy. Anything that changes how a game feels goes through `dev` first
    and gets played on a real phone. `main` is production, and the people on it
    are family, not testers.
 
@@ -72,26 +72,22 @@ bundle errors that an interrupted local workflow can otherwise send to Railway.
 
 ## Deploying and proving the deploy
 
-| Branch | Railway service | URL |
-|---|---|---|
-| `dev` | `hasalon-dev` | https://hasalon-dev-dev.up.railway.app |
-| `main` | production | https://hasalon-games-production.up.railway.app |
+One free Oracle Cloud VM in Jerusalem runs both environments; `deploy/README.md`
+is the runbook and has the addresses.
 
-- Both services are permanently connected to their branches. Do not repoint a
-  service to a feature branch. Merge and push to deploy.
-- Before trusting Railway CLI output, select the intended environment/service:
-  `railway environment dev && railway service hasalon-dev` (or select
-  production explicitly afterward). Railway commands otherwise target the last
-  selected environment.
-- Never infer success from a push or `/healthz`. Confirm
-  `latestDeployment.meta.commitHash` from `railway status --json` equals the
-  branch HEAD; the GitHub webhook has previously failed silently.
-- Keep exactly one replica because rooms are in memory. `railway.json` is the
-  source of truth and `sleepApplication` is intentional.
+| Branch | Container | URL |
+|---|---|---|
+| `dev` | `hasalon-dev` | `https://dev.<ip-dashed>.sslip.io` |
+| `main` | `hasalon-main` | `https://<ip-dashed>.sslip.io` |
+
+- The box polls GitHub every minute and rebuilds whichever branch moved. Merge
+  and push to deploy; there is nothing to repoint.
+- Never infer success from a push or `/healthz`. Confirm the container's
+  `hasalon.commit` label equals the branch HEAD (`deploy/README.md` has the
+  command); a failed build leaves the old container serving.
+- Keep exactly one container per environment because rooms are in memory.
 - A green image/health check does not prove WebSockets. Run `npm run smoke --
-  https://hasalon-dev-dev.up.railway.app` after a dev deploy. `Online` and
-  `Sleeping` are healthy Railway states; include `Failed`/`Crashed` as terminal
-  states when polling.
+  <dev site>` after a dev deploy.
 
 ## Browser and multiplayer test traps
 
