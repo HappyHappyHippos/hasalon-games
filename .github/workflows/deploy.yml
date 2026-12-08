@@ -1,12 +1,9 @@
-# Restores "git push is the deploy" on a self-hosted box.
-#
-# The `test` job runs on pull requests and on `dev`, not just `main`.
-#
-# Both branches auto-deploy on Railway — `dev` to the playtest service, `main`
-# to production — so a merge is a release in both directions. Running the gate
-# on pull requests is what keeps a broken build from becoming a deployed one,
-# since by the time it has landed on `dev` it is already going out.
-name: Deploy
+# The gate in front of both environments. There is no deploy step here: the
+# Oracle box polls GitHub and rebuilds `main` and `dev` itself within a minute
+# of a push (deploy/oracle/hasalon-deploy.sh), so a merge is a release in both
+# directions. Running this on pull requests is what keeps a broken build from
+# becoming a deployed one, since by the time it has landed it is going out.
+name: CI
 
 on:
   push:
@@ -14,11 +11,9 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Two deploys racing would have them fighting over the same working copy and
-# the same container. Queue instead, and never cancel one mid-flight.
 concurrency:
-  group: deploy
-  cancel-in-progress: false
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -33,57 +28,10 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       # Nothing else builds on the way to `main` — the Dockerfile builds on the
-      # box, after this job has already passed — so without this a build break
-      # is only found at deploy time.
+      # box — so without this a build break is only found at deploy time.
       - run: npm run build
       # ~60s of this is app.test.ts driving real WebSockets. Worth it: it is
       # the only thing here that exercises the wire protocol end to end.
       # `npm run test:unit` is the ~35s subset for a local loop.
       - run: npm test
 
-  deploy:
-    needs: test
-    # Two gates, and both matter. Branch pushes and pull requests stop after
-    # `test` — only `main` ever deploys. And it stays off until the box exists:
-    # set the repository variable DEPLOY_ENABLED to `true` once the secrets
-    # below are in place; until then this skips cleanly rather than failing
-    # every push on a missing host.
-    if: |
-      vars.DEPLOY_ENABLED == 'true'
-      && github.ref == 'refs/heads/main'
-      && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Build and restart on the box
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: ${{ secrets.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          script: |
-            set -eu
-            cd ~/hasalon-games
-            git fetch origin main
-            git reset --hard origin/main
-            docker compose -f deploy/docker-compose.yml up -d --build
-            docker image prune -f
-
-      # Liveness only. `/healthz` returns byte-identical JSON across builds, so
-      # it can tell you the service is up and cannot tell you *which* build is
-      # up — that mistake cost a previous session an hour of polling a stale
-      # instance. To check the version, probe the protocol: send a v-N `join`
-      # for a nonexistent room and see whether it answers NO_SUCH_ROOM (current)
-      # or BAD_VERSION (stale). `npm run smoke` does this properly.
-      - name: Verify the service is serving
-        run: |
-          set -eu
-          # The container restarts behind Caddy; give it a moment to come up.
-          for i in $(seq 1 30); do
-            if curl -fsS --max-time 5 "https://${{ secrets.DEPLOY_HOST_NAME }}/healthz" > /tmp/health; then
-              cat /tmp/health
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "healthz never came back" >&2
-          exit 1

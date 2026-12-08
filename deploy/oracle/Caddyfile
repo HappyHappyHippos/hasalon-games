@@ -1,0 +1,47 @@
+# TLS is automatic. Each environment is reachable two ways, so that either
+# certificate failing leaves the other one working:
+#
+#   - <dashed-ip>.sslip.io: a free wildcard DNS name. Let's Encrypt's
+#     per-domain rate limit is shared with everyone else using sslip.io, so an
+#     issuance can occasionally be refused for a few hours.
+#   - the bare IP: Let's Encrypt has issued IP certificates since January 2026,
+#     only on the 6-day `shortlived` profile. Caddy renews them on its own.
+#
+# PUBLIC_IP / PROD_HOST / DEV_HOST come from /etc/hasalon/caddy.env, written by
+# bootstrap.sh. To use a real domain, point it at the box and add a block.
+#
+# WebSockets need no configuration: Caddy 2's reverse_proxy detects the
+# Upgrade and tunnels it, and does not buffer the 30 Hz snapshot stream.
+
+(app) {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:{args[0]}
+}
+
+(ipcert) {
+	tls {
+		issuer acme {
+			profile shortlived
+		}
+	}
+}
+
+# --- production (main) ---
+{$PROD_HOST} {
+	import app 3001
+}
+
+https://{$PUBLIC_IP} {
+	import ipcert
+	import app 3001
+}
+
+# --- playtesting (dev) ---
+{$DEV_HOST} {
+	import app 3002
+}
+
+https://{$PUBLIC_IP}:8443 {
+	import ipcert
+	import app 3002
+}

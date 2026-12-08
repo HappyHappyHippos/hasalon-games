@@ -5,12 +5,12 @@
  * answer to a different question:
  *
  * - **stdout**, one line of NDJSON per event. This is the *stream*, and it is
- *   the portability guarantee: Railway, CloudWatch, Cloud Logging, Loki and
+ *   the portability guarantee: CloudWatch, Cloud Logging, Loki and
  *   `docker logs` all collect stdout with no configuration and no SDK. Moving
  *   host changes nothing here.
  * - **a file**, if `ANALYTICS_FILE` points somewhere. This is the *store*, and
- *   it exists so the dashboard survives a restart — which on Railway happens
- *   every deploy and every time the app is allowed to sleep.
+ *   it exists so the dashboard survives a restart — which happens on every
+ *   deploy.
  * - **memory**, always. This is the *read model*: the dashboard aggregates from
  *   here and nowhere else, so there is exactly one query path regardless of
  *   whether a file is configured. The file's whole job is to refill it at boot.

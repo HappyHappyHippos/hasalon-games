@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import WebSocket from 'ws';
 import { PROTOCOL_VERSION, WS_PATH } from '../packages/shared/src/protocol.ts';
+import { DEV_URL, siteOrExit } from './site.mjs';
 
-const target = (process.argv[2] ?? 'https://hasalon-dev-dev.up.railway.app').replace(/\/$/, '');
+const target = siteOrExit(process.argv[2], DEV_URL, 'npm run probe:turn --').replace(/\/$/, '');
 const ws = new WebSocket(target.replace(/^http/, 'ws') + WS_PATH);
 const identity = { name: 'TURN probe', colorIndex: 0, hat: 0, face: 0 };
 

@@ -1,0 +1,96 @@
+# Exercises deploy/oracle/ without an Oracle account: the Terraform stack must
+# validate, the cloud-init it renders must carry the scripts byte for byte, the
+# Caddyfile must parse, and the real deploy script must build both branches
+# into containers that pass `npm run smoke` over real WebSockets.
+#
+# The one thing it cannot run is bootstrap.sh (it installs Docker over the
+# runner's own and rewrites the firewall); that gets its test on first boot.
+name: Box
+
+on:
+  push:
+    paths: ['deploy/oracle/**', '.github/workflows/box.yml', 'Dockerfile']
+  pull_request:
+    paths: ['deploy/oracle/**', '.github/workflows/box.yml', 'Dockerfile']
+  workflow_dispatch:
+
+jobs:
+  stack:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy/oracle
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - run: echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPlaceholderKeyForCIOnly000000000000000 ci" > authorized_keys
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - name: Rendered cloud-init carries every file intact
+        run: |
+          echo 'base64encode(local.user_data)' | terraform console \
+            -var tenancy_ocid=x -var compartment_ocid=x -var region=il-jerusalem-1 \
+            | python3 -c '
+          import sys, json, base64, yaml
+          text = base64.b64decode(json.loads(sys.stdin.read().strip())).decode()
+          assert text.startswith("#cloud-config"), text[:80]
+          doc = yaml.safe_load(text)
+          files = {f["path"]: base64.b64decode(f["content"]).decode() for f in doc["write_files"]}
+          want = {
+              "/usr/local/sbin/hasalon-bootstrap": "bootstrap.sh",
+              "/usr/local/bin/hasalon-deploy": "hasalon-deploy.sh",
+              "/etc/hasalon/Caddyfile": "Caddyfile",
+          }
+          for path, src in want.items():
+              assert files[path] == open(src).read().replace("\r", ""), path
+              assert "\r" not in files[path], path
+          print("cloud-init OK:", ", ".join(files))
+          '
+      - name: Caddyfile parses
+        run: |
+          docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -e PUBLIC_IP=203.0.113.7 -e PROD_HOST=203-0-113-7.sslip.io -e DEV_HOST=dev.203-0-113-7.sslip.io \
+            caddy:2.11 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+  deploy-script:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Environment files the box would have
+        run: |
+          sudo mkdir -p /etc/hasalon
+          for env in main dev; do printf 'NODE_ENV=production\nADMIN_TOKEN=ci\n' | sudo tee /etc/hasalon/$env.env >/dev/null; done
+      - name: First run builds and starts both branches
+        run: sudo deploy/oracle/hasalon-deploy.sh
+      - name: Second run is a no-op
+        run: |
+          start=$(date +%s)
+          sudo deploy/oracle/hasalon-deploy.sh
+          test $(( $(date +%s) - start )) -lt 30
+      - name: Containers are labelled with the commit they run
+        run: |
+          docker ps --format '{{.Names}} {{.Label "hasalon.commit"}}'
+          test "$(docker inspect -f '{{ index .Config.Labels "hasalon.commit" }}' hasalon-main)" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          test "$(docker inspect -f '{{ index .Config.Labels "hasalon.commit" }}' hasalon-dev)" = "$(git ls-remote origin refs/heads/dev | cut -f1)"
+      - name: Smoke dev
+        run: |
+          for i in $(seq 1 30); do curl -fsS 127.0.0.1:3002/healthz && break; sleep 1; done
+          npm run smoke -- http://127.0.0.1:3002
+      - name: Smoke main (production)
+        run: |
+          for i in $(seq 1 30); do curl -fsS 127.0.0.1:3001/healthz && break; sleep 1; done
+          # main's own copy of the script, so a protocol bump on dev cannot fail this.
+          git fetch -q origin main && git checkout origin/main -- scripts packages/shared
+          npm run smoke -- http://127.0.0.1:3001
+      - name: Container logs
+        if: always()
+        run: |
+          docker logs hasalon-main 2>&1 | tail -20 || true
+          docker logs hasalon-dev 2>&1 | tail -20 || true

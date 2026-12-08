@@ -13,7 +13,7 @@
  * for the rest of the match — they could see everyone moving, and could not
  * move themselves.
  *
- *   npm run smoke                          # against production
+ *   npm run smoke                          # against production (scripts/site.mjs)
  *   npm run smoke -- http://localhost:3000 # against a local `npm start`
  *
  * Deliberately not part of `npm test`: it needs a live server, and vitest runs
@@ -21,11 +21,11 @@
  */
 import WebSocket from 'ws';
 import { PROTOCOL_VERSION, WS_PATH } from '../packages/shared/src/protocol.ts';
+import { PROD_URL, siteOrExit } from './site.mjs';
 
-const DEFAULT_HOST = 'https://hasalon-games-production.up.railway.app';
 const TIMEOUT_MS = 15_000;
 
-const target = process.argv[2] ?? DEFAULT_HOST;
+const target = siteOrExit(process.argv[2], PROD_URL, 'npm run smoke --');
 const wsUrl = target.replace(/^http/, 'ws').replace(/\/$/, '') + WS_PATH;
 
 /**
@@ -435,7 +435,7 @@ console.log(`  ✓ recoil moved the shooter ${pushed.toFixed(0)}px in a second o
  * - `authored` compares the `st` stamps the server puts on the frames. This is
  *   the tick loop's own pacing, with the network removed. It should be flat.
  * - `arrival` compares when they actually landed here, so it also carries
- *   whatever the network and the Railway proxy did in between.
+ *   whatever the network and the reverse proxy did in between.
  */
 const SPACING_SAMPLES = 60;
 const authoredAt = [];
